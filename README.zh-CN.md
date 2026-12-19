@@ -2,9 +2,9 @@
 
 中文 | [English](README.md)
 
-Ollama Gateway 是一个面向 Ollama 兼容模型服务的异步推理网关。它接收推理请求，将请求保存为任务，并根据模型能力、队列状态和资源归属，将任务调度到配置好的 Ollama Worker。
+Ollama Gateway 是用 Go 编写的异步推理网关。客户端提交一次请求即可拿到任务 ID，稍后凭 ID 获取结果。多个团队共用 GPU 时，网关根据模型、队列优先级和资源归属选择空闲的 Ollama Worker。
 
-本项目主要面向自建 GPU 场景：多个团队或用户共享一组有限的 Ollama Worker，其中部分资源归业务方专用，部分资源作为公共能力提供。网关围绕任务提交、状态轮询、结果获取、取消、准入控制和调度策略提供一层 HTTP 控制面。
+[快速开始](#快速开始) · [调度策略](#调度策略) · [API](#api) · [当前限制](#当前限制)
 
 ## 核心能力
 
@@ -18,8 +18,6 @@ Ollama Gateway 是一个面向 Ollama 兼容模型服务的异步推理网关。
 ## 适用场景
 
 当多个业务方在自建 GPU 上运行不同模型，并希望同时满足“资源归属优先”和“空闲资源可复用”时，可以使用该网关。典型配置是：业务方各自拥有一部分 Worker，同时存在若干 `shared` Worker 提供公共模型能力。
-
-本仓库聚焦调度和任务生命周期管理，不覆盖完整推理平台所需的所有能力。鉴权、持久化、指标采集和 GPU 显存规划目前不属于内置范围。
 
 ## 架构
 
@@ -117,19 +115,23 @@ workers:
 
 `workers[].url` 是 Ollama 服务基础地址。网关会将请求转发到 `{url}/api/generate`，请求体保持原样转发。
 
-提交任务时，`X-Model` 应使用 `workers[].models` 中配置的模型名称。
+调度器读取请求头 `X-Model`，上游 Ollama 读取请求体中的 `model`。两处请填写 `workers[].models` 中的同一个模型名，大小写也要一致。
 
 ## 快速开始
 
 ### 1. 启动网关
 
+使用 Go 1.26 或更高版本，在仓库根目录执行以下命令。[默认配置](config.yaml) 启用了模拟执行模式，无需 GPU 或 Ollama。
+
 ```bash
 go run ./cmd/server
 ```
 
-当 `mock: true` 时，不需要真实 Ollama 后端。接入真实 Worker 时，将 `mock` 改为 `false`。
+接入真实 Worker 时，先核对每个 Worker 的 URL 和模型列表，再将 `server.mock` 改为 `false` 并重启服务。
 
 ### 2. 提交任务
+
+在另一个终端提交示例请求。再次提交时更换 `X-Request-ID`，或省略该请求头并使用响应中的 `task_id` 查询。
 
 ```bash
 curl -X POST "http://localhost:1103/api/generate" \
@@ -137,10 +139,10 @@ curl -X POST "http://localhost:1103/api/generate" \
   -H "X-User: userA" \
   -H "X-Model: Qwen3:30b-a3b-thinking-2507-q4_K_M" \
   -H "X-Request-ID: demo-001" \
-  -d '{"model":"Qwen3:30b-a3b-thinking-2507-q4_K_M","prompt":"hello"}'
+  -d '{"model":"Qwen3:30b-a3b-thinking-2507-q4_K_M","prompt":"hello","stream":false}'
 ```
 
-示例响应：
+网关返回 `202 Accepted`。以下为排队时的部分响应字段。
 
 ```json
 {
@@ -157,7 +159,7 @@ curl "http://localhost:1103/api/task?id=demo-001"
 curl "http://localhost:1103/api/task/result?id=demo-001"
 ```
 
-任务排队或执行中时，`/api/task/result` 返回 `202 Accepted`；任务完成后返回上游响应体。
+任务排队或执行中时，结果接口返回 `202 Accepted`。默认模拟任务运行约 30 秒，之后再次查询可看到包含 Worker ID 的 `mock_result`。接入真实 Worker 后，接口返回完整的上游响应体。
 
 任务较多时，可以批量查询状态：
 
@@ -173,9 +175,9 @@ curl -X POST "http://localhost:1103/api/tasks/status" \
 | --- | --- |
 | `POST /api/generate` | 提交异步推理任务，返回 `202 Accepted` 和任务元数据。 |
 | `GET /api/task?id=<task_id>` | 查询任务状态、队列位置、时间字段，以及错误或取消原因。 |
-| `GET /api/task/result?id=<task_id>` | 获取已完成任务的结果；任务未完成时返回 `202`。 |
-| `DELETE /api/task/cancel?id=<task_id>` | 取消排队中的任务。任务一旦派发到 Worker，当前实现不再从 Worker 移除。 |
-| `GET /api/tasks` | 列出任务。支持 `?status=` 过滤；可用 `X-User` 只查看该请求方任务。 |
+| `GET /api/task/result?id=<task_id>` | 已完成时返回结果，排队或运行中返回 `202`，已取消返回 `410`，任务失败返回 `500`。 |
+| `DELETE /api/task/cancel?id=<task_id>` | 取消排队中的任务。尝试取消运行中的任务会收到 `409`。 |
+| `GET /api/tasks` | 列出任务。支持 `?status=` 过滤，可用 `X-User` 只查看该请求方任务。 |
 | `POST /api/tasks/status` | 批量查询任务状态元数据，不返回结果正文。 |
 | `GET /api/queue/status` | 返回队列长度、Worker 数量、任务统计和当前策略。 |
 
@@ -213,12 +215,12 @@ internal/logger/     结构化日志工具
 
 ## 当前限制
 
-- 任务状态和结果保存在内存中；进程重启会丢失全部任务记录，包括排队、执行中和各类终态任务。
-- 未内置认证和授权；需要时应部署在内部网关或鉴权层之后。
+- 任务状态和结果保存在内存中，进程重启会丢失全部任务记录，包括排队、执行中和各类终态任务。
+- 未内置认证和授权，需要时应部署在内部网关或鉴权层之后。
 - 未提供持久化、主备切换或高可用协调。
 - 调度器将每个 Worker 视为一个忙闲槽位，不建模 GPU 显存、模型驻留和模型加载/卸载成本。
-- 网关保存并返回完整响应体，不是流式透传代理。
-- 暂无 metrics 接口；当前主要依赖结构化日志进行运行观测。
+- 网关缓冲完整响应体，不提供流式透传。上游错误状态码不会随响应体转发，客户端还需检查结果内容。
+- 暂无 metrics 接口，当前主要依赖结构化日志进行运行观测。
 
 ## 许可证
 

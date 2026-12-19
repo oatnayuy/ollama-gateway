@@ -2,9 +2,9 @@
 
 [中文](README.zh-CN.md) | English
 
-Ollama Gateway is an asynchronous gateway for Ollama-compatible model services. It accepts inference requests, stores them as tasks, and dispatches them to configured Ollama workers according to model capability, queue state, and resource ownership.
+Ollama Gateway is a Go service that queues inference requests across a pool of Ollama workers. Clients submit a request, receive a task ID, and fetch the result later. Teams sharing GPUs can route jobs by model, priority, and worker ownership.
 
-The project is intended for self-hosted GPU environments where multiple teams share a limited set of Ollama workers. It provides a small HTTP control plane around task submission, polling, cancellation, admission control, and scheduling.
+[Quick start](#quick-start) · [Scheduling policies](#scheduling-policies) · [API](#api) · [Current limitations](#current-limitations)
 
 ## Core Capabilities
 
@@ -18,8 +18,6 @@ The project is intended for self-hosted GPU environments where multiple teams sh
 ## Typical Use Case
 
 The gateway is useful when several business groups or users run their own models on dedicated GPUs, while some models are provided as shared capacity. Dedicated resources should serve their owner first, but idle capacity should still be available to other queues when policy allows it.
-
-This repository focuses on scheduling and task lifecycle management. It is not a complete inference platform: authentication, persistence, metrics, and GPU memory planning are outside the current scope.
 
 ## Architecture
 
@@ -117,19 +115,23 @@ workers:
 
 `workers[].url` is the base Ollama service address. The gateway forwards requests to `{url}/api/generate` and sends the original request body unchanged.
 
-Model names used in `X-Model` should match the names configured under `workers[].models`.
+The scheduler reads `X-Model` from the header. Ollama reads `model` from the JSON body. Use the same model name from `workers[].models` in both places, including capitalization.
 
 ## Quick Start
 
 ### 1. Start the Gateway
 
+Run this command from the repository root with Go 1.26 or later. The [default configuration](config.yaml) enables mock execution, so you can try the gateway without a GPU or Ollama.
+
 ```bash
 go run ./cmd/server
 ```
 
-With `mock: true`, no Ollama backend is required. Set `mock: false` when the configured workers are available.
+To use real workers, check their URLs and model lists, set `server.mock` to `false`, and restart the gateway.
 
 ### 2. Submit a Task
+
+Open a second terminal. For repeat submissions, change `X-Request-ID` or omit it and use the returned `task_id` in the queries below.
 
 ```bash
 curl -X POST "http://localhost:1103/api/generate" \
@@ -137,10 +139,10 @@ curl -X POST "http://localhost:1103/api/generate" \
   -H "X-User: userA" \
   -H "X-Model: Qwen3:30b-a3b-thinking-2507-q4_K_M" \
   -H "X-Request-ID: demo-001" \
-  -d '{"model":"Qwen3:30b-a3b-thinking-2507-q4_K_M","prompt":"hello"}'
+  -d '{"model":"Qwen3:30b-a3b-thinking-2507-q4_K_M","prompt":"hello","stream":false}'
 ```
 
-Example response:
+The gateway returns `202 Accepted`. A queued task includes the following fields.
 
 ```json
 {
@@ -157,7 +159,7 @@ curl "http://localhost:1103/api/task?id=demo-001"
 curl "http://localhost:1103/api/task/result?id=demo-001"
 ```
 
-`/api/task/result` returns `202 Accepted` while a task is queued or running. It returns the upstream response body after completion.
+The result endpoint returns `202 Accepted` while the task is queued or running. With the default settings, poll again after about 30 seconds to see the selected worker ID in `mock_result`. With real workers, a completed task returns the full upstream response body.
 
 For many tasks, query status in batches:
 
@@ -173,8 +175,8 @@ curl -X POST "http://localhost:1103/api/tasks/status" \
 | --- | --- |
 | `POST /api/generate` | Submit an asynchronous inference task. Returns `202 Accepted` with task metadata. |
 | `GET /api/task?id=<task_id>` | Return task status, queue position, timing fields, and error or cancellation reason when present. |
-| `GET /api/task/result?id=<task_id>` | Return the completed result, or `202` while the task is pending. |
-| `DELETE /api/task/cancel?id=<task_id>` | Cancel a queued task. Running tasks cannot be removed from the worker once dispatched. |
+| `GET /api/task/result?id=<task_id>` | Return the completed result, `202` while pending, `410` after cancellation, or `500` on task failure. |
+| `DELETE /api/task/cancel?id=<task_id>` | Cancel a queued task. Attempting to cancel a running task returns `409`. |
 | `GET /api/tasks` | List tasks. Optional `?status=` filter; optional `X-User` header limits results to that requester. |
 | `POST /api/tasks/status` | Return status metadata for a batch of task IDs. Does not include result bodies. |
 | `GET /api/queue/status` | Return queue length, worker counts, task counts, and active policy. |
@@ -213,12 +215,12 @@ internal/logger/     structured log helpers
 
 ## Current Limitations
 
-- Task state and results are stored in memory; restart drops all task records, including queued, running, and terminal tasks.
+- The gateway keeps task state and results in memory. Restarting it drops all task records, including queued, running, and terminal tasks.
 - There is no built-in authentication or authorization. Deploy behind an internal gateway or auth layer when needed.
 - There is no persistence, leader election, or high-availability coordination.
-- The scheduler treats each worker as one busy or idle slot; it does not model GPU memory, model residency, or model load/unload cost.
-- The gateway stores and returns complete response bodies. It is not a streaming passthrough proxy.
-- There is no metrics endpoint yet; operational visibility currently depends on logs.
+- The scheduler treats each worker as one busy or idle slot. It does not model GPU memory, model residency, or model load/unload cost.
+- The gateway buffers the entire response before returning it. Inspect the result body for errors because the gateway does not propagate upstream HTTP status codes.
+- Use logs to monitor the gateway. There is no metrics endpoint yet.
 
 ## License
 
